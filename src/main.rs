@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! sigmaos-boot-env — kernel cmdline and boot environment tool.
 
