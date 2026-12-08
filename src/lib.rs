@@ -1,246 +1,338 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-boot-environment-management: boot environment management component model.
+//! SigmaOS-boot-environment-management: kernel command line and boot
+//! environment inspection/management.
 //!
-//! Real implementation: environments, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! - `/proc/cmdline` parser → BootParam list (key=value, flags, quoted
+//!   values with spaces).
+//! - Parameter classification: boot-critical (root/init/rdinit),
+//!   display (quiet/splash/vt.), security (secureboot/lockdown/memmap),
+//!   debugging (loglevel/ignore_loglevel), mitigations, systemd.*,
+//!   hardware quirks.
+//! - mokutil SecureBoot state backend (`mokutil --sb-state`).
+//! - Boot environment snapshot: kernel release, boot_id, cmdline,
+//!   secureboot, EFI presence.
+//!
+//! Env: SIGMAOS_PROC_CMDLINE, SIGMAOS_MOKUTIL.
 
 use std::collections::BTreeMap;
-use std::fmt;
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
 
+fn proc_cmdline() -> PathBuf {
+    PathBuf::from(std::env::var("SIGMAOS_PROC_CMDLINE").unwrap_or_else(|_| "/proc/cmdline".into()))
+}
+
+fn mokutil() -> String {
+    std::env::var("SIGMAOS_MOKUTIL").unwrap_or_else(|_| "mokutil".into())
+}
+
+fn read_file(p: &PathBuf) -> Option<String> {
+    fs::read_to_string(p).ok().map(|s| s.trim().to_string())
+}
+
+/// One kernel command-line parameter.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Environment {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub detail: String,
+pub struct BootParam {
+    /// Parameter name.
+    pub key: String,
+    /// Value if `key=value` form.
+    pub value: Option<String>,
+    /// True for bare flag params (no `=`).
+    pub is_flag: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
+/// Classification of a parameter's role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ParamClass {
+    /// Root/init selection: root=, rootflags=, init=, rdinit=, BOOT_IMAGE=.
+    BootCritical,
+    /// Filesystem/mount: ro, rw, rootfstype=, rootflags=, resume=, resume_offset=.
+    Mount,
+    /// Display/console: quiet, splash, vt.global_cursor_default=, console=, fbcon=.
+    Console,
+    /// Security: secureboot=, lockdown=, memmap=, initcall_blacklist=, mitigations=.
+    Security,
+    /// Debugging: loglevel=, ignore_loglevel, earlyprintk, initcall_debug, printk.time=.
+    Debug,
+    /// Systemd: systemd.*, rd.systemd.*.
+    Systemd,
+    /// Hardware quirks: acpi=, pci=, iomem=, crashkernel=, microcode.
+    Hardware,
+    /// Module params: module.sig_enforce, names with '.' are often module params.
+    Module,
+    /// Unknown/other.
+    Other,
 }
 
-#[derive(Debug)]
-pub enum BootEnvironmentManagementError {
-    EmptyEnvironmentName,
-    DuplicateEnvironment(String),
-    EmptyEventSubject,
-    Io(std::io::Error),
-    CorruptLine(usize),
-}
-
-impl fmt::Display for BootEnvironmentManagementError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyEnvironmentName => write!(f, "environment name must not be empty"),
-            Self::DuplicateEnvironment(id) => write!(f, "duplicate environment {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
+/// Classify a param key.
+pub fn classify(key: &str) -> ParamClass {
+    match key {
+        "root" | "init" | "rdinit" | "BOOT_IMAGE" | "rootflags" => ParamClass::BootCritical,
+        "ro" | "rw" | "rootfstype" | "resume" | "resume_offset" => ParamClass::Mount,
+        "quiet" | "splash" | "vt.global_cursor_default" | "console" | "fbcon" | "vga" => {
+            ParamClass::Console
         }
-    }
-}
-
-impl std::error::Error for BootEnvironmentManagementError {}
-
-pub struct BootEnvironmentManagement {
-    pub name: String,
-    environments: BTreeMap<String, Environment>,
-    events: BTreeMap<String, Event>,
-}
-
-impl BootEnvironmentManagement {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            environments: BTreeMap::new(),
-            events: BTreeMap::new(),
+        "secureboot" | "lockdown" | "memmap" | "initcall_blacklist" | "mitigations" => {
+            ParamClass::Security
         }
-    }
-
-    pub fn add_environment(
-        &mut self,
-        item: Environment,
-    ) -> Result<(), BootEnvironmentManagementError> {
-        if item.name.trim().is_empty() {
-            return Err(BootEnvironmentManagementError::EmptyEnvironmentName);
+        "loglevel" | "ignore_loglevel" | "earlyprintk" | "initcall_debug" | "printk.time" => {
+            ParamClass::Debug
         }
-        let id = item.id.clone();
-        if self.environments.contains_key(&id) {
-            return Err(BootEnvironmentManagementError::DuplicateEnvironment(
-                id.clone(),
-            ));
-        }
-        self.environments.insert(id, item);
-        Ok(())
-    }
-
-    pub fn environment_count(&self) -> usize {
-        self.environments.len()
-    }
-
-    pub fn get_environment(&self, id: &str) -> Option<&Environment> {
-        self.environments.get(id)
-    }
-
-    pub fn add_event(&mut self, event: Event) -> Result<(), BootEnvironmentManagementError> {
-        if event.subject.trim().is_empty() {
-            return Err(BootEnvironmentManagementError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn environments(&self) -> impl Iterator<Item = &Environment> {
-        self.environments.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.environments.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, BootEnvironmentManagementError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(BootEnvironmentManagementError::Io(e)),
-        };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || BootEnvironmentManagementError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_environment(Environment {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
-                }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
-                }
-                _ => return Err(bad()),
+        "crashkernel" | "acpi" | "pci" | "iomem" | "microcode" => ParamClass::Hardware,
+        _ => {
+            if key.starts_with("systemd.") || key.starts_with("rd.systemd.") {
+                ParamClass::Systemd
+            } else if key.contains('.') && !key.starts_with("BOOT") {
+                ParamClass::Module
+            } else {
+                ParamClass::Other
             }
         }
-        Ok(store)
     }
+}
+
+/// Parse /proc/cmdline content: whitespace-separated tokens,
+/// `key=value` pairs, flags. Handles quoted values with spaces.
+pub fn parse_cmdline(text: &str) -> Vec<BootParam> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        // Skip whitespace.
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        // Read token, honoring double quotes.
+        let start = i;
+        let mut in_quote = false;
+        while i < bytes.len() {
+            let c = bytes[i];
+            if c == b'"' {
+                in_quote = !in_quote;
+                i += 1;
+                continue;
+            }
+            if c.is_ascii_whitespace() && !in_quote {
+                break;
+            }
+            i += 1;
+        }
+        let raw = &text[start..i];
+        // Strip surrounding quotes if whole token quoted.
+        let tok = raw.trim_matches('"');
+        if tok.is_empty() {
+            continue;
+        }
+        if let Some(eq) = tok.find('=') {
+            let key = tok[..eq].to_string();
+            let value = tok[eq + 1..].to_string();
+            // Strip quotes around value.
+            let value = value.trim_matches('"').to_string();
+            out.push(BootParam {
+                key,
+                value: Some(value),
+                is_flag: false,
+            });
+        } else {
+            out.push(BootParam {
+                key: tok.to_string(),
+                value: None,
+                is_flag: true,
+            });
+        }
+    }
+    out
+}
+
+/// Read and parse the live /proc/cmdline.
+pub fn current_cmdline() -> Vec<BootParam> {
+    read_file(&proc_cmdline())
+        .map(|t| parse_cmdline(&t))
+        .unwrap_or_default()
+}
+
+/// Get a param value by key.
+pub fn get<'a>(params: &'a [BootParam], key: &str) -> Option<&'a str> {
+    params
+        .iter()
+        .find(|p| p.key == key)
+        .and_then(|p| p.value.as_deref())
+        .or_else(|| {
+            params
+                .iter()
+                .find(|p| p.key == key && p.is_flag)
+                .map(|_| "")
+        })
+}
+
+/// Whether a flag param is present.
+pub fn has_flag(params: &[BootParam], key: &str) -> bool {
+    params
+        .iter()
+        .any(|p| p.key == key && (p.is_flag || p.value.is_some()))
+}
+
+/// Group params by class.
+pub fn group_by_class(params: &[BootParam]) -> BTreeMap<ParamClass, Vec<&BootParam>> {
+    let mut m: BTreeMap<ParamClass, Vec<&BootParam>> = BTreeMap::new();
+    for p in params {
+        m.entry(classify(&p.key)).or_default().push(p);
+    }
+    m
+}
+
+/// Secure Boot state via mokutil.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecureBoot {
+    Enabled,
+    Disabled,
+    SetupMode,
+    UserMode,
+    Unknown,
+}
+
+/// Parse mokutil --sb-state output.
+pub fn parse_sb_state(text: &str) -> SecureBoot {
+    let t = text.to_lowercase();
+    if t.contains("secureboot enabled") {
+        SecureBoot::Enabled
+    } else if t.contains("secureboot disabled") {
+        SecureBoot::Disabled
+    } else if t.contains("setup mode") {
+        SecureBoot::SetupMode
+    } else if t.contains("user mode") {
+        SecureBoot::UserMode
+    } else {
+        SecureBoot::Unknown
+    }
+}
+
+/// Live mokutil query.
+pub fn secure_boot_state() -> Option<SecureBoot> {
+    let out = Command::new(mokutil()).args(["--sb-state"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(parse_sb_state(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// Whether EFI runtime is present.
+pub fn efi_present() -> bool {
+    PathBuf::from("/sys/firmware/efi").is_dir()
+}
+
+/// Boot environment snapshot.
+#[derive(Debug, Clone)]
+pub struct BootEnv {
+    /// Kernel release (`uname -r` equivalent via /proc/sys/kernel/osrelease).
+    pub kernel_release: String,
+    /// Boot ID (/proc/sys/kernel/random/boot_id).
+    pub boot_id: String,
+    /// Parsed cmdline.
+    pub cmdline: Vec<BootParam>,
+    /// SecureBoot state.
+    pub secure_boot: Option<SecureBoot>,
+    /// EFI runtime present.
+    pub efi: bool,
+}
+
+/// Collect the current boot environment.
+pub fn snapshot() -> BootEnv {
+    BootEnv {
+        kernel_release: read_file(&PathBuf::from("/proc/sys/kernel/osrelease")).unwrap_or_default(),
+        boot_id: read_file(&PathBuf::from("/proc/sys/kernel/random/boot_id")).unwrap_or_default(),
+        cmdline: current_cmdline(),
+        secure_boot: secure_boot_state(),
+        efi: efi_present(),
+    }
+}
+
+/// Find the root= device spec.
+pub fn root_device(params: &[BootParam]) -> Option<&str> {
+    get(params, "root")
+}
+
+/// Whether the kernel was told to be read-only at boot (ro flag).
+pub fn boot_readonly(params: &[BootParam]) -> bool {
+    params.iter().any(|p| p.key == "ro" && p.is_flag)
+        || params
+            .iter()
+            .any(|p| p.key == "rootflags" && p.value.as_deref() == Some("ro"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample_environment(id: &str, name: &str) -> Environment {
-        Environment {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
-        }
+    #[test]
+    fn parse_cmdline_basic() {
+        let p = parse_cmdline("BOOT_IMAGE=/boot/vmlinuz root=UUID=abc ro quiet splash");
+        assert_eq!(p.len(), 5);
+        assert_eq!(p[0].key, "BOOT_IMAGE");
+        assert_eq!(p[0].value.as_deref(), Some("/boot/vmlinuz"));
+        assert!(p[3].is_flag && p[3].key == "quiet");
     }
 
     #[test]
-    fn test_create() {
-        let m = BootEnvironmentManagement::new("BootEnvironmentManagement");
-        assert_eq!(m.name, "BootEnvironmentManagement");
-        assert_eq!(m.environment_count(), 0);
-        assert_eq!(m.event_count(), 0);
+    fn parse_cmdline_quoted() {
+        let p = parse_cmdline(r#"console=ttyS0,115200 loglevel=7 mitigations=off audit=1"#);
+        assert!(p.iter().any(|x| x.key == "console"));
+        let p2 = parse_cmdline(r#"BOOT_IMAGE="/boot/my kernel" root=/dev/sda1"#);
+        assert_eq!(p2[0].value.as_deref(), Some("/boot/my kernel"));
     }
 
     #[test]
-    fn test_add_environment() {
-        let mut m = BootEnvironmentManagement::new("BootEnvironmentManagement");
-        m.add_environment(sample_environment("a1", "Alpha"))
-            .unwrap();
-        assert_eq!(m.environment_count(), 1);
-        assert!(m.get_environment("a1").is_some());
+    fn classify_known() {
+        assert_eq!(classify("root"), ParamClass::BootCritical);
+        assert_eq!(classify("init"), ParamClass::BootCritical);
+        assert_eq!(classify("quiet"), ParamClass::Console);
+        assert_eq!(classify("loglevel"), ParamClass::Debug);
+        assert_eq!(classify("systemd.unit"), ParamClass::Systemd);
+        assert_eq!(classify("module.sig_enforce"), ParamClass::Module);
+        assert_eq!(classify("acpi"), ParamClass::Hardware);
+        assert_eq!(classify("randomkey"), ParamClass::Other);
     }
 
     #[test]
-    fn test_empty_name_rejected() {
-        let mut m = BootEnvironmentManagement::new("BootEnvironmentManagement");
-        assert!(m.add_environment(sample_environment("x", "   ")).is_err());
+    fn get_and_flag() {
+        let p = parse_cmdline("root=/dev/sda1 ro quiet loglevel=7");
+        assert_eq!(get(&p, "root"), Some("/dev/sda1"));
+        assert_eq!(get(&p, "quiet"), Some(""));
+        assert!(has_flag(&p, "quiet"));
+        assert!(!has_flag(&p, "splash"));
     }
 
     #[test]
-    fn test_duplicate_rejected() {
-        let mut m = BootEnvironmentManagement::new("BootEnvironmentManagement");
-        m.add_environment(sample_environment("x", "One")).unwrap();
-        assert!(m.add_environment(sample_environment("x", "Two")).is_err());
+    fn group_by_class_works() {
+        let p = parse_cmdline("root=/dev/sda1 quiet loglevel=7 systemd.unit=emergency.target");
+        let g = group_by_class(&p);
+        assert_eq!(g[&ParamClass::BootCritical].len(), 1);
+        assert_eq!(g[&ParamClass::Console].len(), 1);
+        assert_eq!(g[&ParamClass::Debug].len(), 1);
+        assert_eq!(g[&ParamClass::Systemd].len(), 1);
     }
 
     #[test]
-    fn test_event_validation() {
-        let mut m = BootEnvironmentManagement::new("BootEnvironmentManagement");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
-        };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+    fn sb_state_parse() {
+        assert_eq!(parse_sb_state("SecureBoot enabled"), SecureBoot::Enabled);
+        assert_eq!(parse_sb_state("SecureBoot disabled"), SecureBoot::Disabled);
+        assert_eq!(
+            parse_sb_state("SecureBoot is in Setup Mode"),
+            SecureBoot::SetupMode
+        );
+        assert_eq!(parse_sb_state("garbage"), SecureBoot::Unknown);
+    }
+
+    #[test]
+    fn root_and_ro() {
+        let p = parse_cmdline("root=UUID=xyz ro");
+        assert_eq!(root_device(&p), Some("UUID=xyz"));
+        assert!(boot_readonly(&p));
+        let p2 = parse_cmdline("root=/dev/sda1 rw");
+        assert!(!boot_readonly(&p2));
     }
 }

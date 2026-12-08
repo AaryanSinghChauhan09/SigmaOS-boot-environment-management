@@ -1,164 +1,98 @@
-//! SigmaOS-boot-environment-management — CLI over the persistent environment store.
-//!
-//! Commands:
-//!   environment add <id> <name> [kind] [detail]
-//!   environment list
-//!   event add <id> <subject> [detail] [timestamp]
-//!   event list
-//!   stats
-//!
-//! Store location: `--store PATH`, `$SIGMAOS_BOOT_ENVIRONMENT_MANAGEMENT_STORE`, else
-//! `$XDG_STATE_HOME/sigmaos/boot-environment-management.db`.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! sigmaos-boot-env — kernel cmdline and boot environment tool.
 
-use std::path::PathBuf;
+use boot_environment_management as lib;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
-
-use boot_environment_management::{BootEnvironmentManagement, Environment, Event};
-
-fn fail(msg: impl std::fmt::Display) -> ExitCode {
-    eprintln!("sigmaos-boot-environment-management: {msg}");
-    ExitCode::FAILURE
-}
 
 fn usage() -> ! {
-    eprintln!(
-        "usage: sigmaos-boot-environment-management [--store PATH] <command>\n\
-         \n\
-         commands:\n\
-         \x20 environment add <id> <name> [kind] [detail]\n\
-         \x20 environment list\n\
-         \x20 event add <id> <subject> [detail] [timestamp]\n\
-         \x20 event list\n\
-         \x20 stats"
-    );
+    eprintln!("usage: sigmaos-boot-env <cmd> [args]");
+    eprintln!("  cmdline              show parsed /proc/cmdline");
+    eprintln!("  classes              group params by class");
+    eprintln!("  get <key>            value of one param");
+    eprintln!("  env                  boot environment snapshot");
+    eprintln!("  file <path>          parse a cmdline-format file");
     std::process::exit(2);
 }
 
-fn store_path(args: &[String]) -> Result<(PathBuf, Vec<String>), ExitCode> {
-    let mut path = std::env::var("SIGMAOS_BOOT_ENVIRONMENT_MANAGEMENT_STORE")
-        .map(PathBuf::from)
-        .ok()
-        .or_else(|| {
-            std::env::var("XDG_STATE_HOME")
-                .ok()
-                .map(|d| PathBuf::from(d).join("sigmaos/boot-environment-management.db"))
-        })
-        .or_else(|| {
-            std::env::var("HOME").ok().map(|h| {
-                PathBuf::from(h).join(".local/state/sigmaos/boot-environment-management.db")
-            })
-        })
-        .unwrap_or_else(|| PathBuf::from("boot-environment-management.db"));
-    let mut rest = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == "--store" {
-            match it.next() {
-                Some(p) => path = PathBuf::from(p),
-                None => return Err(fail("--store requires a path")),
-            }
-        } else {
-            rest.push(a.clone());
-        }
+fn class_name(c: lib::ParamClass) -> &'static str {
+    match c {
+        lib::ParamClass::BootCritical => "boot-critical",
+        lib::ParamClass::Mount => "mount",
+        lib::ParamClass::Console => "console",
+        lib::ParamClass::Security => "security",
+        lib::ParamClass::Debug => "debug",
+        lib::ParamClass::Systemd => "systemd",
+        lib::ParamClass::Hardware => "hardware",
+        lib::ParamClass::Module => "module",
+        lib::ParamClass::Other => "other",
     }
-    Ok((path, rest))
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 2 {
         usage();
     }
-    let (path, rest) = match store_path(&args) {
-        Ok(v) => v,
-        Err(code) => return code,
-    };
-    let mut store = match BootEnvironmentManagement::load_from(&path) {
-        Ok(s) => s,
-        Err(e) => return fail(format!("cannot load {}: {e}", path.display())),
-    };
-    let (cmd, rest) = match rest.split_first() {
-        Some((c, sub)) => (c.as_str(), sub),
-        None => usage(),
-    };
-
-    let mut dirty = false;
-    match cmd {
-        "environment" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, name) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(n)) => (i.clone(), n.clone()),
-                    _ => usage(),
-                };
-                let kind = rest.get(3).cloned().unwrap_or_else(|| "default".into());
-                let detail = rest.get(4).cloned().unwrap_or_default();
-                match store.add_environment(Environment {
-                    id,
-                    name,
-                    kind,
-                    detail,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+    match args[1].as_str() {
+        "cmdline" => {
+            for p in lib::current_cmdline() {
+                match &p.value {
+                    Some(v) => println!("{}={}", p.key, v),
+                    None => println!("{}", p.key),
                 }
             }
-            Some("list") => {
-                for it in store.environments() {
-                    println!("{}\t{}\t{}\t{}", it.id, it.name, it.kind, it.detail);
-                }
-            }
-            _ => usage(),
-        },
-        "event" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, subject) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(s)) => (i.clone(), s.clone()),
-                    _ => usage(),
-                };
-                let detail = rest.get(3).cloned().unwrap_or_default();
-                let timestamp = match rest.get(4) {
-                    Some(t) => match t.parse::<u64>() {
-                        Ok(v) => v,
-                        Err(_) => return fail(format!("invalid timestamp: {t}")),
-                    },
-                    None => now(),
-                };
-                match store.add_event(Event {
-                    id,
-                    subject,
-                    detail,
-                    timestamp,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
-                }
-            }
-            Some("list") => {
-                for e in store.events() {
-                    println!("{}\t{}\t{}\t{}", e.id, e.subject, e.timestamp, e.detail);
-                }
-            }
-            _ => usage(),
-        },
-        "stats" => {
-            println!("environments: {}", store.environment_count());
-            println!("events: {}", store.event_count());
+            ExitCode::SUCCESS
         }
+        "classes" => {
+            let params = lib::current_cmdline();
+            let g = lib::group_by_class(&params);
+            for (class, items) in &g {
+                println!("[{}]", class_name(*class));
+                for p in items {
+                    match &p.value {
+                        Some(v) => println!("  {}={}", p.key, v),
+                        None => println!("  {}", p.key),
+                    }
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        "get" if args.len() == 3 => {
+            let params = lib::current_cmdline();
+            match lib::get(&params, &args[2]) {
+                Some(v) => {
+                    println!("{v}");
+                    ExitCode::SUCCESS
+                }
+                None => ExitCode::FAILURE,
+            }
+        }
+        "env" => {
+            let e = lib::snapshot();
+            println!("kernel: {}", e.kernel_release);
+            println!("boot_id: {}", e.boot_id);
+            println!("efi: {}", e.efi);
+            println!("secure_boot: {:?}", e.secure_boot);
+            println!("cmdline params: {}", e.cmdline.len());
+            println!("root: {}", lib::root_device(&e.cmdline).unwrap_or("?"));
+            println!("readonly: {}", lib::boot_readonly(&e.cmdline));
+            ExitCode::SUCCESS
+        }
+        "file" if args.len() == 3 => match std::fs::read_to_string(&args[2]) {
+            Ok(text) => {
+                for p in lib::parse_cmdline(&text) {
+                    match &p.value {
+                        Some(v) => println!("{}={}", p.key, v),
+                        None => println!("{}", p.key),
+                    }
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        },
         _ => usage(),
     }
-
-    if dirty {
-        if let Err(e) = store.save_to(&path) {
-            return fail(format!("cannot save {}: {e}", path.display()));
-        }
-    }
-    ExitCode::SUCCESS
 }
