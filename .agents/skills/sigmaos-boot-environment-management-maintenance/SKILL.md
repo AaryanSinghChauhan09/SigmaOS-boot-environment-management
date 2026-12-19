@@ -1,6 +1,6 @@
 ---
 name: sigmaos-boot-environment-management-maintenance
-description: Maintain SigmaOS-boot-environment-management (system): Boot Environment Management
+description: "Maintain SigmaOS-boot-environment-management (system): Boot Environment Management"
 ---
 
 # SigmaOS-boot-environment-management Maintenance & Parity Skill
