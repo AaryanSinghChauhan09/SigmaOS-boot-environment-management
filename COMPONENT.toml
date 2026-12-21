@@ -7,7 +7,7 @@ description = "Boot Environment Management"
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["sigmaos-boot-environment-management"]
 depends_on = []
 
 [maturity]
