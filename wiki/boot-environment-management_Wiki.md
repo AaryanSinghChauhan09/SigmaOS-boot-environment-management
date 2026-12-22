@@ -1,6 +1,6 @@
 # SigmaOS-boot-environment-management Component Wiki
 
-Boot Environment Management
+Boot environment management — kernel command line and boot entry control
 
 ## Component contract
 

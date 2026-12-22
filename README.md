@@ -1,6 +1,6 @@
 # SigmaOS-boot-environment-management
 
-- **Description:** Boot Environment Management
+- **Description:** Boot environment management — kernel command line and boot entry control
 - **Language:** rust · **Maturity:** Implemented
 - **Implementation:** Rust crate — 2 source file(s), ~438 non-empty LOC
 - **Tests:** `tests/` present

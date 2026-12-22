@@ -4,7 +4,7 @@
 
 ## 1. Current Working Status
 
-- **Description:** Boot Environment Management
+- **Description:** Boot environment management — kernel command line and boot entry control
 - **Working State:** **Implemented & Tested**
 - **Component Metadata:** Name `SigmaOS-boot-environment-management` · Version `0.1.0` · Kind `declarative_config` · Category `Declarative Config`
 - **Declared Maturity:** `Implemented` | **Active Registry (`COMPONENTS-ACTIVE.toml`):** No

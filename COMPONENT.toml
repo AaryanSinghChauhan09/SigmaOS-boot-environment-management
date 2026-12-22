@@ -3,7 +3,7 @@ name = "SigmaOS-boot-environment-management"
 tier = 2
 stability = "beta"
 language = "rust"
-description = "Boot Environment Management"
+description = "Boot environment management — kernel command line and boot entry control"
 upstream = []
 
 [contract]

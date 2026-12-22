@@ -7,7 +7,7 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 ## Current working status
 
 - **Component:** SigmaOS-boot-environment-management
-- **Description:** Boot Environment Management
+- **Description:** Boot environment management — kernel command line and boot entry control
 - **Implementation:** Rust — 3 source file(s), ~448 LOC + 1 shell script(s), ~77 LOC
 - **Language:** rust · **Maturity:** Implemented
 - **Tests:** `tests/` present · **CI workflows:** 3
