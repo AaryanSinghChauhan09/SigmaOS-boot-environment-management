@@ -4,7 +4,7 @@ Boot Environment Management
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-boot-environment-management`
 - **Maturity:** Implemented
 - **Language:** rust
 
