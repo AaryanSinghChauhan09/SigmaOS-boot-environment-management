@@ -20,7 +20,7 @@ Use this skill whenever modifying `SigmaOS-boot-environment-management` code, te
 | **Language** | rust |
 | **License** | GPL-3.0-or-later |
 | **Tier** | Tier 2 |
-| **Provides** | "component" |
+| **Provides** | "sigmaos-boot-environment-management" |
 | **Depends on** | None declared |
 
 ## 2. Current Status
