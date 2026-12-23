@@ -4,6 +4,7 @@ tier = 2
 stability = "beta"
 language = "rust"
 description = "Boot environment management — kernel command line and boot entry control"
+license = "GPL-3.0-or-later"
 upstream = []
 
 [contract]
